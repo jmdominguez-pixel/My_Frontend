@@ -4,7 +4,7 @@ import { useState, FormEvent } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3000';
+const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'https://my-backend-fzk0.onrender.com';
 
 function createFallbackBearerToken(payload: Record<string, string | number | null>): string {
   const toB64Url = (str: string) =>

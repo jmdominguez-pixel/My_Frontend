@@ -26,7 +26,6 @@ interface FieldDef {
   type?: 'text' | 'number';
   placeholder?: string;
   required?: boolean;
-  updateEndpoint?: string;
 }
 
 interface ResourceConfig {
@@ -191,6 +190,13 @@ const ADMIN_RESOURCES: ResourceConfig[] = [
   },
 ];
 
+function formatNetworkError(err: unknown, endpoint: string): string {
+  if (err instanceof TypeError) {
+    return `Cannot reach ${API_BASE}${endpoint}. Ensure the backend server is running, awake, and allows CORS for custom headers.`;
+  }
+  return err instanceof Error ? err.message : 'Unable to complete request.';
+}
+
 /* ============================================================================
    1. ADMIN PORTAL COMPONENT (Full GET, POST, PUT, DELETE across all tables)
    ============================================================================ */
@@ -237,11 +243,25 @@ function AdminPortal({
             next[resItem.key] = Array.isArray(data) ? data.length : 0;
           }
         } catch {
-          // Ignore single count error
+          // Ignore single count error so one failing route doesn't wipe others
         }
       }),
     );
-    setCounts(next);
+    if (Object.keys(next).length > 0) {
+      setCounts((prev) => ({ ...prev, ...next }));
+    }
+  }, [headers]);
+
+  const loadCategories = useCallback(async () => {
+    try {
+      const catRes = await fetch(`${API_BASE}/category`, { headers: headers() });
+      if (catRes.ok) {
+        const catData = await catRes.json().catch(() => []);
+        setCategories(Array.isArray(catData) ? catData : []);
+      }
+    } catch {
+      // Ignore lookup error when viewing another resource
+    }
   }, [headers]);
 
   const loadRows = useCallback(
@@ -249,10 +269,7 @@ function AdminPortal({
       setLoading(true);
       setError('');
       try {
-        const [listRes, catRes] = await Promise.all([
-          fetch(`${API_BASE}/${key}`, { headers: headers() }),
-          fetch(`${API_BASE}/category`, { headers: headers() }),
-        ]);
+        const listRes = await fetch(`${API_BASE}/${key}`, { headers: headers() });
         const listData = await listRes.json().catch(() => []);
         if (!listRes.ok) {
           throw new Error(listData.message || `GET /${key} failed (${listRes.status}).`);
@@ -260,30 +277,26 @@ function AdminPortal({
         const safeList = Array.isArray(listData) ? listData : [];
         setRows(safeList);
         setCounts((prev) => ({ ...prev, [key]: safeList.length }));
-
-        if (catRes.ok) {
-          const catData = await catRes.json().catch(() => []);
-          setCategories(Array.isArray(catData) ? catData : []);
-        }
+        void loadCategories();
       } catch (err) {
         setRows([]);
-        setError(err instanceof Error ? err.message : 'Unable to fetch records.');
+        setError(formatNetworkError(err, `/${key}`));
       } finally {
         setLoading(false);
       }
     },
-    [headers],
+    [headers, loadCategories],
   );
 
   useEffect(() => {
-    loadCounts();
+    void loadCounts();
   }, [loadCounts]);
 
   useEffect(() => {
     setEditingId(null);
     setFormValues({});
     setMessage('');
-    loadRows(activeKey);
+    void loadRows(activeKey);
   }, [activeKey, loadRows]);
 
   function startEdit(row: Record<string, unknown>) {
@@ -298,7 +311,8 @@ function AdminPortal({
       if (field.name === 'password') {
         prefilled[field.name] = '';
       } else {
-        prefilled[field.name] = row[field.name] !== undefined && row[field.name] !== null ? String(row[field.name]) : '';
+        prefilled[field.name] =
+          row[field.name] !== undefined && row[field.name] !== null ? String(row[field.name]) : '';
       }
     }
     setFormValues(prefilled);
@@ -324,18 +338,17 @@ function AdminPortal({
     }
 
     const isUpdate = editingId !== null;
-    // UsersController updates role via PUT /users/:id/role; all other resources use PUT /:resource/:id
-    const url =
+    const endpoint =
       isUpdate && activeResource.key === 'users'
-        ? `${API_BASE}/users/${editingId}/role`
+        ? `/users/${editingId}/role`
         : isUpdate
-          ? `${API_BASE}/${activeResource.key}/${editingId}`
-          : `${API_BASE}/${activeResource.key}`;
+          ? `/${activeResource.key}/${editingId}`
+          : `/${activeResource.key}`;
 
     const method = isUpdate ? 'PUT' : 'POST';
 
     try {
-      const res = await fetch(url, {
+      const res = await fetch(`${API_BASE}${endpoint}`, {
         method,
         headers: headers(),
         body: JSON.stringify(payload),
@@ -355,7 +368,7 @@ function AdminPortal({
       await loadRows(activeKey);
       await loadCounts();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Save failed.');
+      setError(formatNetworkError(err, endpoint));
     } finally {
       setSubmitting(false);
     }
@@ -365,8 +378,9 @@ function AdminPortal({
     if (id === undefined || id === null) return;
     setError('');
     setMessage('');
+    const endpoint = `/${activeResource.key}/${id}`;
     try {
-      const res = await fetch(`${API_BASE}/${activeResource.key}/${id}`, {
+      const res = await fetch(`${API_BASE}${endpoint}`, {
         method: 'DELETE',
         headers: headers(),
       });
@@ -381,7 +395,7 @@ function AdminPortal({
       await loadRows(activeKey);
       await loadCounts();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Delete failed.');
+      setError(formatNetworkError(err, endpoint));
     }
   }
 
@@ -390,7 +404,6 @@ function AdminPortal({
 
   return (
     <div className="min-h-screen bg-slate-100">
-      {/* Admin Top Header */}
       <header className="border-b border-slate-800 bg-slate-900 text-white">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-6 py-4">
           <div className="flex items-center gap-3">
@@ -407,14 +420,16 @@ function AdminPortal({
                   ADMIN • FULL CRUD (GET / POST / PUT / DELETE)
                 </span>
               </div>
-              <p className="text-xs text-slate-400">Signed in as {userEmail || 'Admin'}</p>
+              <p className="text-xs text-slate-400">
+                Signed in as {userEmail || 'Admin'} • API: {API_BASE}
+              </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2.5">
             <button
               type="button"
-              onClick={() => loadRows(activeKey)}
+              onClick={() => void loadRows(activeKey)}
               className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700"
             >
               Refresh (GET)
@@ -431,7 +446,6 @@ function AdminPortal({
       </header>
 
       <div className="mx-auto max-w-7xl px-6 py-8">
-        {/* All-Table KPI Summary Cards */}
         <div className="grid gap-3 sm:grid-cols-2 md:grid-cols-5">
           {ADMIN_RESOURCES.map((item) => {
             const selected = item.key === activeKey;
@@ -469,9 +483,7 @@ function AdminPortal({
           </div>
         )}
 
-        {/* Main 2-Column CRUD Workspace */}
         <div className="mt-6 grid gap-6 lg:grid-cols-3">
-          {/* POST / PUT Form */}
           <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs lg:col-span-1">
             <div className="flex items-center justify-between">
               <div>
@@ -533,7 +545,6 @@ function AdminPortal({
 
             <form onSubmit={handleSave} className="mt-4 space-y-3.5">
               {activeResource.fields.map((field) => {
-                // When editing a user, only role is updated via PUT /users/:id/role
                 if (editingId !== null && activeResource.key === 'users' && field.name !== 'role') {
                   return null;
                 }
@@ -605,7 +616,6 @@ function AdminPortal({
             </form>
           </div>
 
-          {/* GET / PUT / DELETE Records View */}
           <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs lg:col-span-2">
             <div className="flex items-center justify-between">
               <div>
@@ -648,12 +658,15 @@ function AdminPortal({
                           className={isBeingEdited ? 'bg-amber-50/70' : 'hover:bg-slate-50/70'}
                         >
                           {columns.map((col) => (
-                            <td key={col} className="max-w-50 truncate px-3 py-2.5 text-slate-800 whitespace-nowrap">
+                            <td
+                              key={col}
+                              className="max-w-[200px] truncate px-3 py-2.5 text-slate-800 whitespace-nowrap"
+                            >
                               {col === 'image_url' && row[col] ? (
                                 <img
                                   src={String(row[col])}
                                   alt="thumb"
-                                  className="h-9 w-12 rounded-md object-cover border border-slate-200"
+                                  className="h-9 w-12 rounded-md border border-slate-200 object-cover"
                                   onError={(e) => {
                                     (e.currentTarget as HTMLImageElement).src = FALLBACK_FOOD_IMG;
                                   }}
@@ -675,7 +688,7 @@ function AdminPortal({
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => handleDelete(recordId)}
+                                  onClick={() => void handleDelete(recordId)}
                                   className="rounded-md border border-red-200 bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-600 hover:bg-red-100"
                                 >
                                   Delete
@@ -787,14 +800,14 @@ function CustomerPortal({
         }
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load menu.');
+      setError(formatNetworkError(err, '/food-item'));
     } finally {
       setLoading(false);
     }
   }, [customerId, headers]);
 
   useEffect(() => {
-    loadCustomerPortalData();
+    void loadCustomerPortalData();
   }, [loadCustomerPortalData]);
 
   function addToCart(food: Record<string, unknown>) {
@@ -853,7 +866,6 @@ function CustomerPortal({
       const restaurantId =
         Number(firstCat?.restaurant_id) || Number(restaurants[0]?.restaurant_id) || 1;
 
-      // 1. Create Order
       const orderRes = await fetch(`${API_BASE}/orders`, {
         method: 'POST',
         headers: headers(),
@@ -871,7 +883,6 @@ function CustomerPortal({
 
       const orderId = Number(orderData.order_id);
 
-      // 2. Create Order_Items
       await Promise.all(
         cart.map((item) =>
           fetch(`${API_BASE}/order-item`, {
@@ -887,7 +898,6 @@ function CustomerPortal({
         ),
       );
 
-      // 3. Create Payment record
       await fetch(`${API_BASE}/payment`, {
         method: 'POST',
         headers: headers(),
@@ -899,7 +909,6 @@ function CustomerPortal({
         }),
       });
 
-      // 4. Create Delivery record if address provided
       if (deliveryAddress.trim()) {
         await fetch(`${API_BASE}/delivery`, {
           method: 'POST',
@@ -917,7 +926,7 @@ function CustomerPortal({
       setTab('my-orders');
       await loadCustomerPortalData();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Checkout failed.');
+      setError(formatNetworkError(err, '/orders'));
     } finally {
       setCheckingOut(false);
     }
@@ -930,7 +939,6 @@ function CustomerPortal({
 
   return (
     <div className="min-h-screen bg-slate-50">
-      {/* Customer Header */}
       <header className="border-b border-slate-200 bg-white">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-6 py-4">
           <div className="flex items-center gap-3">
@@ -997,7 +1005,6 @@ function CustomerPortal({
 
         {tab === 'menu' ? (
           <div className="grid gap-6 lg:grid-cols-3">
-            {/* Food Menu Grid */}
             <div className="lg:col-span-2">
               <div className="flex flex-wrap items-center gap-2">
                 <button
@@ -1090,7 +1097,6 @@ function CustomerPortal({
               )}
             </div>
 
-            {/* Customer Order Cart & Checkout */}
             <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs lg:col-span-1 h-fit">
               <h2 className="text-base font-bold text-slate-900">
                 Your Order Cart ({cart.reduce((s, i) => s + i.quantity, 0)})
@@ -1174,7 +1180,6 @@ function CustomerPortal({
             </div>
           </div>
         ) : (
-          /* Customer My Orders, Payments & Delivery Tracking */
           <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs">
             <h2 className="text-base font-bold text-slate-900">My Orders & Delivery Status</h2>
             {myOrders.length === 0 ? (
